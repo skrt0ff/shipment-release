@@ -62,7 +62,10 @@ jobs:
           TAG="$NAME:sha-$GITHUB_SHA"
           docker build --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$TAG" .
           docker run -d --name smoke -p 127.0.0.1:8080:8080 "$TAG"
-          curl -fsS --retry 8 --retry-connrefused 'http://localhost:8080/plan?items=17&capacity=6' | python -c "import json,sys; assert json.load(sys.stdin)==dict(cartons=3,full=2,remainder=5)"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then docker logs smoke || true; fi; docker rm -f smoke >/dev/null 2>&1 || true; exit "$rc"' EXIT
+          curl -fsS --connect-timeout 2 --max-time 5 --retry 8 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health >/dev/null
+          RESULT=$(curl -fsS --connect-timeout 2 --max-time 5 'http://127.0.0.1:8080/plan?items=17&capacity=6')
+          printf '%s\n' "$RESULT" | python -c "import json,sys; assert json.load(sys.stdin)==dict(cartons=3,full=2,remainder=5)"
           docker push "$TAG"
           echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$TAG")" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
