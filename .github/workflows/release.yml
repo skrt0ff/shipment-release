@@ -1,0 +1,104 @@
+name: Shipment release
+on: [push, pull_request, workflow_dispatch]
+permissions: {contents: read}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pytest
+      - run: python -m pytest -q --junitxml=junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: tests, path: junit.xml}
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: SAST
+        id: sast
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/src" semgrep/semgrep semgrep scan --config p/python --severity ERROR --error --json service.py > sast.json
+      - name: Secret scan (redacted)
+        id: secretscan
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/repo" -w /repo zricethezav/gitleaks:v8.24.2 git --redact=100 --report-format json --report-path /repo/gitleaks.json .
+      - name: Build runtime for dependency inventory
+        run: docker build -t shipment:audit .
+      - name: SCA of installed direct and transitive application libraries
+        id: sca
+        continue-on-error: true
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.61.1 image --scanners vuln --pkg-types library --severity HIGH,CRITICAL --exit-code 1 --format json shipment:audit > sca.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-results
+          path: |
+            sast.json
+            sca.json
+            gitleaks.json
+      - name: Enforce three gates
+        if: always()
+        run: test "${{ steps.sast.outcome }}-${{ steps.secretscan.outcome }}-${{ steps.sca.outcome }}" = success-success-success
+  publish:
+    needs: [tests, security]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: {contents: read, packages: write}
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: release
+        run: |
+          NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TAG="$NAME:sha-$GITHUB_SHA"
+          docker build --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$TAG" .
+          docker run -d --name smoke -p 127.0.0.1:8080:8080 "$TAG"
+          curl -fsS --retry 8 --retry-connrefused 'http://localhost:8080/plan?items=17&capacity=6' | python -c "import json,sys; assert json.load(sys.stdin)==dict(cartons=3,full=2,remainder=5)"
+          docker push "$TAG"
+          echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$TAG")" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: classroom
+    env:
+      RELEASE_IMAGE: ${{ needs.publish.outputs.image }}
+      TARGET_HOST: ${{ secrets.TARGET_HOST }}
+      TARGET_USER: ${{ secrets.TARGET_USER }}
+      SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install ansible-core && ansible-galaxy collection install community.docker
+      - name: Deploy twice; never publish raw inventory or SSH logs
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          python -c 'import json,os; json.dump({"all":{"children":{"target":{"hosts":{"node":{"ansible_host":os.environ["TARGET_HOST"],"ansible_user":os.environ["TARGET_USER"]}}}}}},open("inventory.yml","w"))'
+          trap 'rm -f ~/.ssh/deploy inventory.yml' EXIT
+          ansible-playbook -i inventory.yml --private-key ~/.ssh/deploy deploy/site.yml >/dev/null 2>&1 || { echo "First deployment failed"; exit 1; }
+          ansible-playbook -i inventory.yml --private-key ~/.ssh/deploy deploy/site.yml -e verify_repeat=true >/dev/null 2>&1 || { echo "Repeat deployment failed"; exit 1; }
+          echo 'Verified remote business API twice; repeat container unchanged.' >> "$GITHUB_STEP_SUMMARY"
+  report:
+    needs: [publish, deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install reportlab
+      - run: python report.py
+        env:
+          TAG: ${{ needs.publish.outputs.tag }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+      - uses: actions/upload-artifact@v4
+        with: {name: submission-report, path: final.pdf}

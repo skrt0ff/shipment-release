@@ -1,0 +1,59 @@
+- name: Deploy exact image to independent Linux host
+  hosts: target
+  gather_facts: false
+  connection: ssh
+  tasks:
+    - name: Read target machine identity over SSH
+      ansible.builtin.slurp:
+        src: /etc/machine-id
+      register: remote_identity
+      no_log: true
+    - name: Reject deployment back to the control runner
+      ansible.builtin.assert:
+        that:
+          - (remote_identity.content | b64decode | trim | length) == 32
+          - (remote_identity.content | b64decode | trim) != (lookup('file','/etc/machine-id') | trim)
+      no_log: true
+    - name: Identify effective remote user
+      ansible.builtin.command: id -u
+      register: remote_uid
+      changed_when: false
+    - name: Check group membership
+      ansible.builtin.command: id -Gn
+      register: remote_groups
+      changed_when: false
+    - name: Reject root or privileged Docker group
+      ansible.builtin.assert:
+        that:
+          - remote_uid.stdout is match('^[1-9][0-9]*$')
+          - "'docker' not in remote_groups.stdout.split()"
+    - name: Check actual user daemon security options
+      ansible.builtin.command:
+        argv: [docker, --host, "unix:///run/user/{{ remote_uid.stdout }}/docker.sock", info, --format, "{% raw %}{{json .SecurityOptions}}{% endraw %}"]
+      register: daemon_security
+      changed_when: false
+    - name: Require rootless engine before making changes
+      ansible.builtin.assert:
+        that: "'name=rootless' in (daemon_security.stdout | from_json)"
+    - name: Converge application container
+      community.docker.docker_container:
+        docker_host: "unix:///run/user/{{ remote_uid.stdout }}/docker.sock"
+        name: shipment-release
+        image: "{{ lookup('env','RELEASE_IMAGE') }}"
+        pull: missing
+        state: started
+        restart_policy: unless-stopped
+        published_ports: ["127.0.0.1:8080:8080"]
+      register: container
+    - name: Verify live business API
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/plan?items=17&capacity=6
+        return_content: true
+      register: api
+      retries: 12
+      delay: 2
+      until: api.status == 200 and api.json == {'cartons':3,'full':2,'remainder':5}
+    - name: Require unchanged container on repeat
+      ansible.builtin.assert:
+        that: not container.changed
+      when: verify_repeat | default(false) | bool
